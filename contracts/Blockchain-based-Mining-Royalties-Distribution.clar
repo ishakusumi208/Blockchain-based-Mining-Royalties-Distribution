@@ -382,3 +382,52 @@
         (ok true)
     )
 )
+
+(define-data-var admin-owner principal (var-get contract-owner))
+(define-data-var admin-pending-owner (optional principal) none)
+
+(define-read-only (admin-get-owner)
+    (var-get admin-owner)
+)
+
+(define-read-only (admin-get-pending-owner)
+    (var-get admin-pending-owner)
+)
+
+(define-public (admin-propose-owner (p principal))
+    (begin
+        (if (is-eq tx-sender (var-get admin-owner))
+            (begin
+                (var-set admin-pending-owner (some p))
+                (ok true)
+            )
+            (err u100)
+        )
+    )
+)
+
+(define-public (admin-cancel-ownership-proposal)
+    (begin
+        (if (is-eq tx-sender (var-get admin-owner))
+            (begin
+                (var-set admin-pending-owner none)
+                (ok true)
+            )
+            (err u100)
+        )
+    )
+)
+
+(define-public (admin-accept-ownership)
+    (match (var-get admin-pending-owner)
+        new-owner (if (is-eq tx-sender new-owner)
+            (begin
+                (var-set admin-owner new-owner)
+                (var-set admin-pending-owner none)
+                (ok true)
+            )
+            (err u101)
+        )
+        (err u102)
+    )
+)
