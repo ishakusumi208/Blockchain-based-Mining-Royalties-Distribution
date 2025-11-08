@@ -7,6 +7,7 @@
 (define-constant ERR_POOL_INACTIVE (err u106))
 (define-constant ERR_INVALID_SHARE (err u107))
 (define-constant ERR_DISTRIBUTION_FAILED (err u108))
+(define-constant ERR_INVALID_RANK (err u109))
 
 (define-data-var contract-owner principal tx-sender)
 (define-data-var pool-counter uint u0)
@@ -61,6 +62,23 @@
     (list 500 principal)
 )
 
+(define-map pool-performance
+    uint
+    {
+        total-revenue-generated: uint,
+        total-participants: uint,
+        total-stakes-value: uint,
+        total-rewards-paid: uint,
+        revenue-per-block: uint,
+        performance-score: uint,
+        last-updated: uint,
+        active-since: uint,
+    }
+)
+
+(define-data-var leaderboard-top-pools (list 50 uint) (list))
+(define-data-var performance-update-interval uint u144)
+
 (define-read-only (get-contract-owner)
     (var-get contract-owner)
 )
@@ -97,6 +115,39 @@
 
 (define-read-only (get-pool-participants (pool-id uint))
     (default-to (list) (map-get? pool-participants pool-id))
+)
+
+(define-read-only (get-pool-performance (pool-id uint))
+    (map-get? pool-performance pool-id)
+)
+
+(define-read-only (get-leaderboard)
+    (var-get leaderboard-top-pools)
+)
+
+(define-read-only (get-pool-rank (pool-id uint))
+    (let ((leaderboard (var-get leaderboard-top-pools)))
+        (index-of? leaderboard pool-id)
+    )
+)
+
+(define-read-only (get-pool-roi (pool-id uint))
+    (match (get-pool-performance pool-id)
+        perf-data (let (
+                (total-stakes (get total-stakes-value perf-data))
+                (total-rewards (get total-rewards-paid perf-data))
+            )
+            (if (> total-stakes u0)
+                (ok (/ (* total-rewards u10000) total-stakes))
+                (ok u0)
+            )
+        )
+        (err u0)
+    )
+)
+
+(define-read-only (get-top-performing-pools (count uint))
+    (var-get leaderboard-top-pools)
 )
 
 (define-read-only (calculate-rewards
@@ -163,6 +214,16 @@
 
         (map-set pool-total-stakes new-pool-id u0)
         (map-set pool-participants new-pool-id (list))
+        (map-set pool-performance new-pool-id {
+            total-revenue-generated: u0,
+            total-participants: u0,
+            total-stakes-value: u0,
+            total-rewards-paid: u0,
+            revenue-per-block: u0,
+            performance-score: u0,
+            last-updated: current-block,
+            active-since: current-block,
+        })
 
         (var-set pool-counter new-pool-id)
         (var-set total-pools (+ (var-get total-pools) u1))
@@ -228,6 +289,18 @@
         )
 
         (map-set pool-total-stakes pool-id (+ current-total-stakes amount))
+
+        (match (get-pool-performance pool-id)
+            perf-data (map-set pool-performance pool-id
+                (merge perf-data {
+                    total-participants: (len (get-pool-participants pool-id)),
+                    total-stakes-value: (+ current-total-stakes amount),
+                    last-updated: stacks-block-height,
+                })
+            )
+            true
+        )
+
         (ok true)
     )
 )
@@ -255,6 +328,26 @@
             block: current-block,
         }
             revenue
+        )
+
+        (match (get-pool-performance pool-id)
+            perf-data (let (
+                    (blocks-since-update (- current-block (get last-updated perf-data)))
+                    (new-total-revenue (+ (get total-revenue-generated perf-data) revenue))
+                    (rev-per-block (if (> blocks-since-update u0)
+                        (/ revenue blocks-since-update)
+                        u0
+                    ))
+                )
+                (map-set pool-performance pool-id
+                    (merge perf-data {
+                        total-revenue-generated: new-total-revenue,
+                        revenue-per-block: rev-per-block,
+                        last-updated: current-block,
+                    })
+                )
+            )
+            true
         )
 
         (ok true)
@@ -291,6 +384,16 @@
 
         (map-set mining-pools pool-id
             (merge pool-data { total-distributed: (+ (get total-distributed pool-data) rewards) })
+        )
+
+        (match (get-pool-performance pool-id)
+            perf-data (map-set pool-performance pool-id
+                (merge perf-data {
+                    total-rewards-paid: (+ (get total-rewards-paid perf-data) rewards),
+                    last-updated: stacks-block-height,
+                })
+            )
+            true
         )
 
         (ok rewards)
@@ -334,6 +437,17 @@
         )
 
         (map-set pool-total-stakes pool-id (- current-total-stakes amount))
+
+        (match (get-pool-performance pool-id)
+            perf-data (map-set pool-performance pool-id
+                (merge perf-data {
+                    total-stakes-value: (- current-total-stakes amount),
+                    last-updated: stacks-block-height,
+                })
+            )
+            true
+        )
+
         (ok true)
     )
 )
@@ -429,5 +543,67 @@
             (err u101)
         )
         (err u102)
+    )
+)
+
+(define-private (calculate-performance-score (pool-id uint))
+    (match (get-pool-performance pool-id)
+        perf-data (let (
+                (revenue (get total-revenue-generated perf-data))
+                (participants (get total-participants perf-data))
+                (stakes (get total-stakes-value perf-data))
+                (rewards (get total-rewards-paid perf-data))
+                (rev-per-block (get revenue-per-block perf-data))
+                (revenue-score (/ revenue u1000))
+                (participant-score (* participants u100))
+                (stake-score (/ stakes u10000))
+                (rev-velocity-score (* rev-per-block u10))
+            )
+            (ok (+ revenue-score
+                (+ participant-score (+ stake-score rev-velocity-score))
+            ))
+        )
+        (err u0)
+    )
+)
+
+(define-public (update-pool-performance-score (pool-id uint))
+    (let (
+            (pool-data (unwrap! (map-get? mining-pools pool-id) ERR_POOL_NOT_FOUND))
+            (perf-data (unwrap! (get-pool-performance pool-id) ERR_POOL_NOT_FOUND))
+            (revenue (get total-revenue-generated perf-data))
+            (participants (get total-participants perf-data))
+            (stakes (get total-stakes-value perf-data))
+            (rewards (get total-rewards-paid perf-data))
+            (rev-per-block (get revenue-per-block perf-data))
+            (revenue-score (/ revenue u1000))
+            (participant-score (* participants u100))
+            (stake-score (/ stakes u10000))
+            (rev-velocity-score (* rev-per-block u10))
+            (new-score (+ revenue-score
+                (+ participant-score (+ stake-score rev-velocity-score))
+            ))
+        )
+        (map-set pool-performance pool-id
+            (merge perf-data {
+                performance-score: new-score,
+                last-updated: stacks-block-height,
+            })
+        )
+        (ok new-score)
+    )
+)
+
+(define-public (add-pool-to-leaderboard (pool-id uint))
+    (let (
+            (current-leaderboard (var-get leaderboard-top-pools))
+            (pool-data (unwrap! (map-get? mining-pools pool-id) ERR_POOL_NOT_FOUND))
+        )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+        (var-set leaderboard-top-pools
+            (unwrap! (as-max-len? (append current-leaderboard pool-id) u50)
+                ERR_DISTRIBUTION_FAILED
+            ))
+        (ok true)
     )
 )
